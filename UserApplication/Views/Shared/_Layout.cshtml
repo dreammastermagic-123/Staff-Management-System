@@ -1,4 +1,4 @@
-﻿@using System.Security.Claims
+@using System.Security.Claims
 @{
 	bool isAuthenticated = User.Identity?.IsAuthenticated == true;
 	bool isAdmin = User.IsInRole("Admin");
@@ -467,18 +467,7 @@
 									<span class="js-theme-icon">🌙</span>
 								</button>
 							</li>
-							<li class="nav-item">
-								<a class="nav-link ops-nav-link @(currentAction == "Login" && Context.Request.Query["adminOnly"] != "true" ? "active" : "")"
-								   asp-controller="Account" asp-action="Login" asp-route-adminOnly="false">
-									Member Login
-								</a>
-							</li>
-							<li class="nav-item">
-								<a class="nav-link ops-nav-link @(currentAction == "Login" && Context.Request.Query["adminOnly"] == "true" ? "active" : "")"
-								   asp-controller="Account" asp-action="Login" asp-route-adminOnly="true">
-									Admin Portal
-								</a>
-							</li>
+							
 							<li class="nav-item">
 								<a class="btn ops-cta-btn" asp-controller="Account" asp-action="Register">
 									Create Account
