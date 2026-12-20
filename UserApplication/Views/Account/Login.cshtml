@@ -1,6 +1,5 @@
-﻿@{
+@{
 	ViewData["Title"] = "OpsDesk — Sign In";
-	bool adminOnly = ViewBag.AdminOnly == true;
 }
 
 <style>
@@ -43,27 +42,16 @@
 			<div>
 				<h4 class="mb-1 fw-bold">OpsDesk</h4>
 				<small class="text-secondary">
-					@(adminOnly ? "Administrator Portal Sign-In" : "Workspace & Directory Sign-In")
+					Workspace &amp; Directory Sign-In
 				</small>
 			</div>
-			<span class="badge @(adminOnly ? "bg-warning text-dark" : "bg-secondary")">
-				@(adminOnly ? "ADMIN LOGIN" : "PORTAL")
+			<span class="badge bg-secondary">
+				PORTAL
 			</span>
 		</div>
 	</div>
 
 	<div class="p-4">
-		<div class="btn-group w-100 mb-3" role="group">
-			<a asp-action="Login" asp-route-adminOnly="false"
-			   class="btn btn-sm @(!adminOnly ? "ops-btn-navy" : "btn-outline-secondary")">
-				Member Login
-			</a>
-			<a asp-action="Login" asp-route-adminOnly="true"
-			   class="btn btn-sm @(adminOnly ? "ops-btn-navy" : "btn-outline-secondary")">
-				Admin Login
-			</a>
-		</div>
-
 		@if (ViewBag.Error != null)
 		{
 			<div class="alert alert-danger py-2 small">@ViewBag.Error</div>
@@ -71,7 +59,6 @@
 
 		<form asp-action="Login" method="post">
 			@Html.AntiForgeryToken()
-			<input type="hidden" name="requireAdmin" value="@(adminOnly ? "true" : "false")" />
 
 			<div class="mb-3">
 				<label class="form-label fw-semibold small">Email Address</label>
@@ -84,7 +71,7 @@
 			</div>
 
 			<button type="submit" class="btn ops-btn-navy w-100 py-2 fw-semibold">
-				@(adminOnly ? "Sign In as Admin" : "Sign In")
+				Sign In
 			</button>
 		</form>
 
