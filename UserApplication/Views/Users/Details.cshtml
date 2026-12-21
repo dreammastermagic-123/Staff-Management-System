@@ -1,45 +1,167 @@
 ﻿@model UserApplication.Models.UserWorkspaceViewModel
+@using UserApplication.Models
 @{
 	ViewData["Title"] = $"OpsDesk — {Model.User.Name} Dashboard";
 	bool isAdmin = ViewBag.IsAdmin == true;
+	bool isOwnProfile = ViewBag.IsOwnProfile == true;
 
-	int totalTasks = Model.Tasks.Count;
-	int completedTasks = Model.Tasks.Count(t => t.Status == "Completed");
-	int inProgressTasks = Model.Tasks.Count(t => t.Status == "In Progress");
-	int pendingTasks = Model.Tasks.Count(t => t.Status == "Pending");
-	int completionPct = totalTasks > 0 ? (int)Math.Round((double)completedTasks / totalTasks * 100) : 0;
+	var assignableUsers = ViewBag.AssignableUsers as List<User> ?? new List<User>();
+	var todayAttendance = ViewBag.TodayAttendance as List<AttendanceRecord> ?? new List<AttendanceRecord>();
+	var completedLogs = ViewBag.CompletedLogs as List<TaskCompletionLog> ?? new List<TaskCompletionLog>();
+	var completedSubmissions = ViewBag.CompletedSubmissions as List<CompanyTask> ?? new List<CompanyTask>();
+	int totalActiveLogCount = ViewBag.TotalActiveLogCount ?? completedLogs.Count;
+	int dashboardLogLimit = ViewBag.DashboardLogLimit ?? 15;
+	var returnUrl = Context.Request.Path + Context.Request.QueryString;
+
+	int totalTasks = ViewBag.TotalTaskCount ?? Model.Tasks.Count;
+	int completedTasks = ViewBag.CompletedTaskCount ?? Model.Tasks.Count(t => t.Status == "Completed");
+	int inProgressTasks = ViewBag.InProgressTaskCount ?? Model.Tasks.Count(t => t.Status == "In Progress");
+	int pendingTasks = ViewBag.PendingTaskCount ?? Model.Tasks.Count(t => t.Status == "Pending");
+	int openTasks = inProgressTasks + pendingTasks;
+	// Submitted ("Completed") tasks are excluded from progress calculation
+	int progressPct = totalTasks > 0 ? (int)Math.Round((double)inProgressTasks / totalTasks * 100) : 0;
+	int onlineCount = todayAttendance.Count(a => a.IsOnline);
+
+	string GetInitials(string? name) =>
+		string.IsNullOrWhiteSpace(name)
+			? "OD"
+			: string.Concat(name.Split(' ', StringSplitOptions.RemoveEmptyEntries).Take(2).Select(s => char.ToUpperInvariant(s[0])));
 }
 
 <style>
-	body {
-		background-color: #f1f5f9;
-		color: #0f172a;
-	}
-
 	.ops-header-card {
-		background-color: #0f172a;
+		background-color: #0b1220;
 		color: #f1f5f9;
+		border: 1px solid rgba(148, 163, 184, 0.18);
 		border-radius: 12px;
 		padding: 1.5rem;
 	}
 
 	.ops-surface {
-		background: #ffffff;
-		border: 1px solid #e2e8f0;
+		background: #0f172a;
+		color: #f1f5f9;
+		border: 1px solid rgba(148, 163, 184, 0.18);
 		border-radius: 12px;
-		box-shadow: 0 4px 16px rgba(15, 23, 42, 0.04);
+		box-shadow: 0 4px 16px rgba(2, 6, 23, 0.35);
 	}
 
+		.ops-surface .table {
+			--bs-table-bg: transparent;
+			--bs-table-color: #e2e8f0;
+			--bs-table-border-color: rgba(148, 163, 184, 0.18);
+		}
+
+			.ops-surface .table thead th {
+				background-color: rgba(30, 41, 59, 0.75);
+				color: #cbd5e1;
+				border-bottom-color: rgba(148, 163, 184, 0.25);
+			}
+
+		.ops-surface .form-control,
+		.ops-surface .form-select {
+			background-color: #0b1220;
+			color: #f1f5f9;
+			border-color: rgba(148, 163, 184, 0.28);
+		}
+
+			.ops-surface .form-control[type="file"]::file-selector-button {
+				background-color: #1e293b;
+				color: #f8fafc;
+				border: 0;
+				border-right: 1px solid rgba(148, 163, 184, 0.28);
+				margin-right: 0.65rem;
+			}
+
 	.ops-btn-navy {
-		background-color: #0f172a;
+		background-color: #1e293b;
 		color: #ffffff;
-		border: none;
+		border: 1px solid rgba(148, 163, 184, 0.3);
 	}
 
 		.ops-btn-navy:hover {
-			background-color: #1e293b;
+			background-color: #334155;
 			color: #ffffff;
 		}
+
+	.story-strip {
+		display: flex;
+		gap: 0.85rem;
+		overflow-x: auto;
+		padding: 0.35rem 0.15rem 0.65rem;
+		scrollbar-width: thin;
+	}
+
+	.story-item {
+		flex: 0 0 96px;
+		display: flex;
+		flex-direction: column;
+		align-items: center;
+		text-align: center;
+		cursor: pointer;
+		border: 1px solid transparent;
+		background: transparent;
+		border-radius: 12px;
+		padding: 0.45rem 0.35rem;
+		transition: transform 0.15s ease, background-color 0.15s ease, border-color 0.15s ease;
+	}
+
+		.story-item:hover {
+			transform: translateY(-2px);
+			background-color: rgba(56, 189, 248, 0.08);
+			border-color: rgba(56, 189, 248, 0.35);
+		}
+
+	.story-ring {
+		width: 60px;
+		height: 60px;
+		border-radius: 50%;
+		padding: 3px;
+		display: flex;
+		align-items: center;
+		justify-content: center;
+		position: relative;
+		margin-bottom: 0.45rem;
+	}
+
+		.story-ring.is-online {
+			background: linear-gradient(135deg, #10b981, #38bdf8);
+			box-shadow: 0 0 0 2px rgba(16, 185, 129, 0.22);
+		}
+
+		.story-ring.is-offline {
+			background: #64748b;
+			opacity: 0.72;
+		}
+
+	.story-avatar {
+		width: 100%;
+		height: 100%;
+		border-radius: 50%;
+		background: #0f172a;
+		color: #f8fafc;
+		font-weight: 800;
+		font-size: 0.9rem;
+		display: flex;
+		align-items: center;
+		justify-content: center;
+		border: 2px solid #0f172a;
+	}
+
+	.story-name {
+		font-size: 0.78rem;
+		font-weight: 700;
+		line-height: 1.15;
+		max-width: 90px;
+		white-space: nowrap;
+		overflow: hidden;
+		text-overflow: ellipsis;
+	}
+
+	.story-time {
+		font-size: 0.68rem;
+		color: #94a3b8;
+		margin-top: 0.15rem;
+	}
 </style>
 
 <div class="container py-4">
@@ -48,15 +170,18 @@
 			<div class="d-flex align-items-center gap-2 mb-1">
 				<h3 class="mb-0 fw-bold">@Model.User.Name</h3>
 				<span class="badge bg-secondary">@Model.User.Role</span>
-				@if (isAdmin)
+				@if (isAdmin && !isOwnProfile)
 				{
 					<span class="badge bg-info text-dark">Admin View (Read-Only Profile)</span>
 				}
 			</div>
-			<div class="text-secondary small">@Model.User.Email</div>
+			<div class="text-light opacity-75 small">@Model.User.Email</div>
 		</div>
 
-		<a asp-action="Index" class="btn btn-outline-light btn-sm">Back to Directory</a>
+		@if (isAdmin)
+		{
+			<a asp-action="Index" class="btn btn-outline-light btn-sm">Back to Directory</a>
+		}
 	</div>
 
 	@if (TempData["SuccessMessage"] != null)
@@ -69,151 +194,518 @@
 	}
 
 	<div class="row g-3 mb-4">
-		<div class="col-6 col-md-3">
-			<div class="ops-surface p-3">
-				<div class="text-muted small">Total Tasks</div>
+		<div class="col-6 col-md-3 col-xl">
+			<div class="ops-surface p-3 h-100">
+				<div class="text-secondary small">Total Tasks</div>
 				<div class="fs-4 fw-bold">@totalTasks</div>
 			</div>
 		</div>
-		<div class="col-6 col-md-3">
-			<div class="ops-surface p-3">
-				<div class="text-muted small">In Progress</div>
+		<div class="col-6 col-md-3 col-xl">
+			<div class="ops-surface p-3 h-100">
+				<div class="text-secondary small">In Progress</div>
 				<div class="fs-4 fw-bold">@inProgressTasks</div>
 			</div>
 		</div>
-		<div class="col-6 col-md-3">
-			<div class="ops-surface p-3">
-				<div class="text-muted small">Pending</div>
+		<div class="col-6 col-md-3 col-xl">
+			<div class="ops-surface p-3 h-100">
+				<div class="text-secondary small">Pending</div>
 				<div class="fs-4 fw-bold">@pendingTasks</div>
 			</div>
 		</div>
-		<div class="col-6 col-md-3">
-			<div class="ops-surface p-3">
-				<div class="text-muted small">Completion</div>
-				<div class="fs-4 fw-bold">@completionPct%</div>
+		<div class="col-6 col-md-3 col-xl">
+			<div class="ops-surface p-3 h-100">
+				<div class="text-secondary small">Submitted</div>
+				<div class="fs-4 fw-bold text-success">@completedTasks</div>
+			</div>
+		</div>
+		<div class="col-12 col-xl">
+			<div class="ops-surface p-3 h-100">
+				<div class="text-secondary small">Active Progress</div>
+				<div class="fs-4 fw-bold">@progressPct%</div>
 			</div>
 		</div>
 	</div>
 
 	<div class="ops-surface p-3 mb-4">
 		<div class="d-flex justify-content-between small fw-semibold mb-1">
-			<span>Workspace Completion Progress</span>
-			<span>@completedTasks of @totalTasks completed (@completionPct%)</span>
+			<span>Active Queue Progress (Excludes Submitted)</span>
+			<span>@inProgressTasks in progress · @openTasks open of @totalTasks total (@completedTasks submitted)</span>
 		</div>
-		<div class="progress" style="height: 10px;">
+		<div class="progress" style="height: 10px; background-color: rgba(148, 163, 184, 0.25);">
 			<div class="progress-bar" role="progressbar"
-				 style="width: @completionPct%; background-color: #0f172a;"
-				 aria-valuenow="@completionPct" aria-valuemin="0" aria-valuemax="100"></div>
+				 style="width: @progressPct%; background-color: #0ea5e9;"
+				 aria-valuenow="@progressPct" aria-valuemin="0" aria-valuemax="100"></div>
 		</div>
 	</div>
 
-	<div class="row g-4">
-		<div class="col-lg-4">
-			<div class="ops-surface p-4">
-				<h5 class="fw-bold mb-3">Assign Task</h5>
-				<form asp-action="AssignTask" method="post">
-					@Html.AntiForgeryToken()
-					<input type="hidden" name="userId" value="@Model.User.Id" />
+	@if (isAdmin)
+	{
+		<div class="ops-surface p-3 p-md-4 mb-4">
+			<div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-3">
+				<div class="d-flex align-items-center gap-2">
+					<h5 class="fw-bold mb-0">Daily Attendance Stories</h5>
+					<span class="badge bg-success-subtle text-success border border-success-subtle">
+						@DateTime.UtcNow.ToString("MMM dd") · @onlineCount online
+					</span>
+				</div>
 
-					<div class="mb-3">
-						<label class="form-label small fw-semibold">Title</label>
-						<input type="text" name="title" class="form-control" required placeholder="Deliverable title" />
+				<div class="d-flex flex-wrap align-items-center gap-2">
+					<input type="search" id="attendanceSearchInput" class="form-control form-control-sm"
+						   style="width: 210px;" placeholder="Search staff..." autocomplete="off" />
+
+					<div class="btn-group btn-group-sm" role="group" aria-label="Attendance filter">
+						<button type="button" class="btn btn-light active js-att-filter" data-filter="all">All</button>
+						<button type="button" class="btn btn-outline-secondary js-att-filter" data-filter="online">Online</button>
+						<button type="button" class="btn btn-outline-secondary js-att-filter" data-filter="offline">Offline</button>
 					</div>
-
-					<div class="mb-3">
-						<label class="form-label small fw-semibold">Department</label>
-						<select name="department" class="form-select">
-							<option value="Operations">Operations</option>
-							<option value="Engineering">Engineering</option>
-							<option value="Finance">Finance</option>
-							<option value="HR & Compliance">HR &amp; Compliance</option>
-						</select>
-					</div>
-
-					<div class="mb-3">
-						<label class="form-label small fw-semibold">Priority</label>
-						<select name="priority" class="form-select">
-							<option value="Low">Low</option>
-							<option value="Medium" selected>Medium</option>
-							<option value="High">High</option>
-						</select>
-					</div>
-
-					<div class="mb-3">
-						<label class="form-label small fw-semibold">Due Date</label>
-						<input type="date" name="dueDate" class="form-control"
-							   value="@DateTime.Today.AddDays(7).ToString("yyyy-MM-dd")" />
-					</div>
-
-					<button type="submit" class="btn ops-btn-navy w-100">Assign Task</button>
-				</form>
+				</div>
 			</div>
+
+			@if (!todayAttendance.Any())
+			{
+				<p class="text-secondary small mb-0">No check-ins recorded for today yet.</p>
+			}
+			else
+			{
+				<div class="story-strip" id="attendanceStoryStrip">
+					@foreach (var record in todayAttendance)
+					{
+						var displayName = record.User?.Name ?? "Unknown";
+						var statusClass = record.IsOnline ? "online" : "offline";
+						<button type="button"
+								class="story-item js-story-card"
+								data-user-id="@record.UserId"
+								data-name="@displayName.ToLowerInvariant()"
+								data-status="@statusClass"
+								title="Click to select @displayName in Assign Task">
+							<div id="story-ring-@record.UserId" class="story-ring @(record.IsOnline ? "is-online" : "is-offline")">
+								<div class="story-avatar">@GetInitials(displayName)</div>
+							</div>
+							<div class="story-name">@displayName</div>
+							<div class="story-time">@record.FirstSeenAt.ToLocalTime().ToString("HH:mm")</div>
+							<span id="status-dot-@record.UserId"
+								  class="badge mt-1 @(record.IsOnline ? "bg-success" : "bg-secondary")"
+								  style="font-size: 0.65rem;">
+								<span id="status-text-@record.UserId">@(record.IsOnline ? "Online" : "Offline")</span>
+							</span>
+						</button>
+					}
+				</div>
+				<div class="text-secondary small mt-1" id="attendanceEmptySearch" style="display: none;">
+					No matching attendance stories for today.
+				</div>
+			}
 		</div>
+	}
 
-		<div class="col-lg-8">
-			<div class="ops-surface p-4">
-				<h5 class="fw-bold mb-3">Assigned Tasks</h5>
+	<div class="row g-4">
+		@if (isAdmin)
+		{
+			<div class="col-lg-5">
+				<div class="ops-surface p-4">
+					<h5 class="fw-bold mb-3">Assign Task</h5>
+					<form asp-action="AssignTask" method="post">
+						@Html.AntiForgeryToken()
+						<input type="hidden" name="returnToUserId" value="@Model.User.Id" />
 
-				@if (!Model.Tasks.Any())
-				{
-					<p class="text-muted mb-0">No tasks assigned to this workspace yet.</p>
-				}
-				else
-				{
-					<div class="table-responsive">
-						<table class="table align-middle mb-0">
-							<thead class="table-light">
+						<div class="mb-3">
+							<label class="form-label small fw-semibold">Assign To</label>
+							<select name="userId" id="assignToSelect" class="form-select" required>
+								@foreach (var u in assignableUsers)
+								{
+									<option value="@u.Id" selected="@(u.Id == Model.User.Id ? "selected" : null)">
+										@u.Name (@u.Role)
+									</option>
+								}
+							</select>
+						</div>
+
+						<div class="mb-3">
+							<label class="form-label small fw-semibold">Title</label>
+							<input type="text" name="title" class="form-control" required placeholder="Deliverable title" />
+						</div>
+
+						<div class="row g-2 mb-3">
+							<div class="col-sm-6">
+								<label class="form-label small fw-semibold">Department</label>
+								<select name="department" class="form-select">
+									<option value="Operations">Operations</option>
+									<option value="Engineering">Engineering</option>
+									<option value="Finance">Finance</option>
+									<option value="HR & Compliance">HR & Compliance</option>
+								</select>
+							</div>
+							<div class="col-sm-6">
+								<label class="form-label small fw-semibold">Priority</label>
+								<select name="priority" class="form-select">
+									<option value="Low">Low</option>
+									<option value="Medium" selected>Medium</option>
+									<option value="High">High</option>
+								</select>
+							</div>
+						</div>
+
+						<div class="mb-3">
+							<label class="form-label small fw-semibold">Due Date</label>
+							<input type="date" name="dueDate" class="form-control"
+								   value="@DateTime.Today.AddDays(7).ToString("yyyy-MM-dd")" />
+						</div>
+
+						<button type="submit" class="btn ops-btn-navy w-100">Assign Task</button>
+					</form>
+				</div>
+			</div>
+
+			<div class="col-lg-7">
+				<div class="ops-surface p-4">
+					<div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-3">
+						<div>
+							<h5 class="fw-bold mb-0">Completed Submissions</h5>
+							<div class="small text-secondary">
+								Showing latest @completedLogs.Count of @totalActiveLogCount
+							</div>
+						</div>
+						<div class="d-flex flex-wrap align-items-center gap-2">
+							<input type="date" id="completedDateFilter" class="form-control form-control-sm" style="width: 155px;" />
+							<input type="search" id="completedSearchInput" class="form-control form-control-sm" style="width: 195px;" placeholder="Filter recent..." />
+							<a asp-action="SubmissionArchive" class="btn btn-sm btn-outline-light">View Full Archive</a>
+						</div>
+					</div>
+
+					@{
+						bool hasRows = completedLogs.Any() || completedSubmissions.Any();
+					}
+
+					<div class="table-responsive" id="completedSubmissionsWrapper" style="@(hasRows ? "" : "display:none;")">
+						<table class="table align-middle mb-0" id="completedSubmissionsTable">
+							<thead>
 								<tr>
-									<th>Task</th>
-									<th>Department</th>
-									<th>Priority</th>
-									<th>Due</th>
-									<th>Status</th>
-									<th class="text-end">Controls</th>
+									<th>Employee</th>
+									<th>Task Details</th>
+									<th>Completed</th>
+									<th class="text-end">File & Actions</th>
 								</tr>
 							</thead>
-							<tbody>
-								@foreach (var task in Model.Tasks)
+							<tbody id="adminCompletedFeedBody">
+								@if (completedLogs.Any())
 								{
-									<tr>
-										<td class="fw-semibold">@task.Title</td>
-										<td>@task.Department</td>
-										<td>@task.Priority</td>
-										<td>@task.DueDate.ToString("yyyy-MM-dd")</td>
-										<td>
-											<span class="badge @(task.Status == "Completed" ? "bg-success" : task.Status == "In Progress" ? "bg-primary" : "bg-secondary")">
-												@task.Status
-											</span>
-										</td>
-										<td class="text-end">
-											<form asp-action="UpdateTaskStatus" method="post" class="d-inline">
-												@Html.AntiForgeryToken()
-												<input type="hidden" name="taskId" value="@task.Id" />
-												<input type="hidden" name="userId" value="@Model.User.Id" />
-												<input type="hidden" name="status"
-													   value="@(task.Status == "Pending" ? "In Progress" : "Completed")" />
-												@if (task.Status != "Completed")
+									foreach (var log in completedLogs)
+									{
+										var completedLocal = log.CompletedAt.ToLocalTime();
+										var dateKey = completedLocal.ToString("yyyy-MM-dd");
+										var searchText = $"{log.EmployeeName} {log.EmployeeEmail} {log.TaskTitle} {log.Department} {log.Priority}".ToLowerInvariant();
+										<tr class="js-completed-row" data-log-id="@log.Id" data-date="@dateKey" data-search="@searchText">
+											<td>
+												<div class="fw-semibold">@log.EmployeeName</div>
+												<div class="small text-secondary">@log.EmployeeEmail</div>
+											</td>
+											<td>
+												<div class="fw-semibold">@log.TaskTitle</div>
+												<div class="small text-secondary">@log.Department · @log.Priority</div>
+											</td>
+											<td>
+												<div>@completedLocal.ToString("yyyy-MM-dd")</div>
+												<div class="small text-secondary">@completedLocal.ToString("HH:mm")</div>
+											</td>
+											<td class="text-end">
+												<div class="d-inline-flex gap-1">
+													@if (!string.IsNullOrEmpty(log.AttachmentStoredName))
+													{
+														<a asp-action="DownloadSubmissionFile" asp-route-logId="@log.Id" class="btn btn-sm btn-outline-info">
+															📎 @(log.AttachmentFileName ?? "Download")
+														</a>
+													}
+													<form asp-action="ArchiveSubmission" method="post" class="d-inline">
+														@Html.AntiForgeryToken()
+														<input type="hidden" name="logId" value="@log.Id" />
+														<input type="hidden" name="returnUrl" value="@returnUrl" />
+														<button type="submit" class="btn btn-sm btn-outline-light">Archive</button>
+													</form>
+												</div>
+											</td>
+										</tr>
+									}
+								}
+								else
+								{
+									foreach (var item in completedSubmissions)
+									{
+										var completedLocal = (item.CompletedAt ?? DateTime.UtcNow).ToLocalTime();
+										var dateKey = completedLocal.ToString("yyyy-MM-dd");
+										var searchText = $"{item.User?.Name} {item.User?.Email} {item.Title} {item.Department} {item.Priority}".ToLowerInvariant();
+										<tr class="js-completed-row" data-task-id="@item.Id" data-date="@dateKey" data-search="@searchText">
+											<td>
+												<div class="fw-semibold">@(item.User?.Name ?? "Unknown")</div>
+												<div class="small text-secondary">@(item.User?.Email ?? "")</div>
+											</td>
+											<td>
+												<div class="fw-semibold">@item.Title</div>
+												<div class="small text-secondary">@item.Department · @item.Priority</div>
+											</td>
+											<td>
+												<div>@completedLocal.ToString("yyyy-MM-dd")</div>
+												<div class="small text-secondary">@completedLocal.ToString("HH:mm")</div>
+											</td>
+											<td class="text-end">
+												@if (!string.IsNullOrEmpty(item.AttachmentStoredName))
 												{
-													<button type="submit" class="btn btn-sm ops-btn-navy">
-														@(task.Status == "Pending" ? "Start" : "Complete")
-													</button>
+													<a asp-action="DownloadTaskFile" asp-route-taskId="@item.Id" class="btn btn-sm btn-outline-info">
+														📎 @(item.AttachmentFileName ?? "Download")
+													</a>
 												}
-											</form>
-
-											<form asp-action="DeleteTask" method="post" class="d-inline ms-1">
-												@Html.AntiForgeryToken()
-												<input type="hidden" name="taskId" value="@task.Id" />
-												<input type="hidden" name="userId" value="@Model.User.Id" />
-												<button type="submit" class="btn btn-sm btn-outline-danger">Remove</button>
-											</form>
-										</td>
-									</tr>
+												else
+												{
+													<span class="text-secondary small">No file</span>
+												}
+											</td>
+										</tr>
+									}
 								}
 							</tbody>
 						</table>
 					</div>
-				}
+
+					<p class="text-secondary mb-0" id="completedEmptyState" style="@(hasRows ? "display:none;" : "")">
+						No completed tasks from your team yet.
+					</p>
+				</div>
 			</div>
-		</div>
+		}
+		else
+		{
+			<div class="col-12">
+				<div class="ops-surface p-4">
+					<h5 class="fw-bold mb-3">Assigned Tasks</h5>
+
+					@if (!Model.Tasks.Any())
+					{
+						<p class="text-secondary mb-0">No active tasks left. Completed submissions have been sent to your admin.</p>
+					}
+					else
+					{
+						<div class="table-responsive">
+							<table class="table align-middle mb-0">
+								<thead>
+									<tr>
+										<th>Task</th>
+										<th>Department</th>
+										<th>Priority</th>
+										<th>Due</th>
+										<th>Status</th>
+										<th>Deliverable & Submit</th>
+									</tr>
+								</thead>
+								<tbody>
+									@foreach (var task in Model.Tasks)
+									{
+										<tr>
+											<td class="fw-semibold">@task.Title</td>
+											<td>@task.Department</td>
+											<td>@task.Priority</td>
+											<td>@task.DueDate.ToString("yyyy-MM-dd")</td>
+											<td>
+												<span class="badge @(task.Status == "In Progress" ? "bg-primary" : "bg-secondary")">
+													@task.Status
+												</span>
+											</td>
+											<td>
+												@if (!string.IsNullOrEmpty(task.AttachmentFileName))
+												{
+													<div class="mb-1">
+														<a asp-action="DownloadTaskFile" asp-route-taskId="@task.Id"
+														   class="small text-info text-decoration-none fw-semibold text-truncate d-inline-block"
+														   style="max-width: 190px;" title="@task.AttachmentFileName">
+															📎 @task.AttachmentFileName
+														</a>
+													</div>
+												}
+
+												<form asp-action="SubmitTask" method="post" enctype="multipart/form-data"
+													  class="d-flex flex-wrap align-items-center gap-2">
+													@Html.AntiForgeryToken()
+													<input type="hidden" name="taskId" value="@task.Id" />
+													<input type="hidden" name="userId" value="@Model.User.Id" />
+													<input type="file" name="file" class="form-control form-control-sm" style="max-width: 210px;" />
+
+													@if (task.Status == "Pending")
+													{
+														<button type="submit" formaction="@Url.Action("UpdateTaskStatus", "Users")"
+																name="status" value="In Progress"
+																class="btn btn-sm btn-outline-light">
+															Start
+														</button>
+													}
+
+													<button type="submit" class="btn btn-sm ops-btn-navy">
+														Submit
+													</button>
+												</form>
+											</td>
+										</tr>
+									}
+								</tbody>
+							</table>
+						</div>
+					}
+				</div>
+			</div>
+		}
 	</div>
 </div>
+
+@section Scripts {
+	<script>
+		(function () {
+			const searchInput = document.getElementById('attendanceSearchInput');
+			const filterButtons = document.querySelectorAll('.js-att-filter');
+			const storyCards = document.querySelectorAll('.js-story-card');
+			const emptyMsg = document.getElementById('attendanceEmptySearch');
+			const assignSelect = document.getElementById('assignToSelect');
+			let activeFilter = 'all';
+
+			function applyStoryFilters() {
+				const term = (searchInput?.value || '').trim().toLowerCase();
+				let visibleCount = 0;
+
+				storyCards.forEach(function (card) {
+					const name = card.getAttribute('data-name') || '';
+					const status = card.getAttribute('data-status') || 'offline';
+					const matchesName = !term || name.includes(term);
+					const matchesStatus = activeFilter === 'all' || status === activeFilter;
+					const show = matchesName && matchesStatus;
+
+					card.style.display = show ? '' : 'none';
+					if (show) visibleCount++;
+				});
+
+				if (emptyMsg) {
+					emptyMsg.style.display = (storyCards.length > 0 && visibleCount === 0) ? '' : 'none';
+				}
+			}
+
+			searchInput?.addEventListener('input', applyStoryFilters);
+
+			filterButtons.forEach(function (btn) {
+				btn.addEventListener('click', function () {
+					activeFilter = btn.getAttribute('data-filter') || 'all';
+					filterButtons.forEach(function (b) {
+						b.classList.remove('btn-light', 'active');
+						b.classList.add('btn-outline-secondary');
+					});
+					btn.classList.remove('btn-outline-secondary');
+					btn.classList.add('btn-light', 'active');
+					applyStoryFilters();
+				});
+			});
+
+			storyCards.forEach(function (card) {
+				card.addEventListener('click', function () {
+					const userId = card.getAttribute('data-user-id');
+					if (assignSelect && userId) {
+						assignSelect.value = userId;
+						assignSelect.focus();
+					}
+				});
+			});
+
+			const origObserver = new MutationObserver(function (mutations) {
+				mutations.forEach(function (m) {
+					const el = m.target;
+					if (!el.id || !el.id.startsWith('status-dot-')) return;
+					const userId = el.id.replace('status-dot-', '');
+					const ring = document.getElementById('story-ring-' + userId);
+					const card = document.querySelector('.js-story-card[data-user-id="' + userId + '"]');
+					const isOnline = el.classList.contains('bg-success');
+
+					if (ring) {
+						ring.classList.toggle('is-online', isOnline);
+						ring.classList.toggle('is-offline', !isOnline);
+					}
+					if (card) {
+						card.setAttribute('data-status', isOnline ? 'online' : 'offline');
+					}
+					applyStoryFilters();
+				});
+			});
+
+			storyCards.forEach(function (card) {
+				const userId = card.getAttribute('data-user-id');
+				const dot = document.getElementById('status-dot-' + userId);
+				if (dot) {
+					origObserver.observe(dot, { attributes: true, attributeFilter: ['class'] });
+				}
+			});
+
+			const completedDateFilter = document.getElementById('completedDateFilter');
+			const completedSearchInput = document.getElementById('completedSearchInput');
+			const maxRows = @dashboardLogLimit;
+
+			function filterCompletedRows() {
+				const rows = document.querySelectorAll('.js-completed-row');
+				const selectedDate = completedDateFilter?.value || '';
+				const term = (completedSearchInput?.value || '').trim().toLowerCase();
+
+				rows.forEach(function (row) {
+					const rowDate = row.getAttribute('data-date') || '';
+					const rowSearch = row.getAttribute('data-search') || '';
+					const matchesDate = !selectedDate || rowDate === selectedDate;
+					const matchesTerm = !term || rowSearch.includes(term);
+					row.style.display = (matchesDate && matchesTerm) ? '' : 'none';
+				});
+			}
+
+			completedDateFilter?.addEventListener('change', filterCompletedRows);
+			completedSearchInput?.addEventListener('input', filterCompletedRows);
+
+			window.opsAppendCompletedSubmission = function (data) {
+				const tbody = document.getElementById('adminCompletedFeedBody');
+				const wrapper = document.getElementById('completedSubmissionsWrapper');
+				const emptyState = document.getElementById('completedEmptyState');
+				if (!tbody) return;
+
+				if (wrapper) wrapper.style.display = '';
+				if (emptyState) emptyState.style.display = 'none';
+
+				const existing = tbody.querySelector(
+					'tr[data-log-id="' + (data.logId || '') + '"], tr[data-task-id="' + (data.taskId || '') + '"]'
+				);
+				if (existing) existing.remove();
+
+				const row = document.createElement('tr');
+				row.className = 'js-completed-row';
+				row.setAttribute('data-log-id', data.logId || '');
+				row.setAttribute('data-task-id', data.taskId || '');
+				row.setAttribute('data-date', data.completedDate || '');
+				row.setAttribute('data-search', ((data.employeeName || '') + ' ' + (data.employeeEmail || '') + ' ' + (data.taskTitle || '') + ' ' + (data.department || '') + ' ' + (data.priority || '')).toLowerCase());
+
+				const fileLink = data.attachmentName
+					? (data.logId
+						? '<a href="/Users/DownloadSubmissionFile?logId=' + encodeURIComponent(data.logId) + '" class="btn btn-sm btn-outline-info">📎 ' + data.attachmentName + '</a>'
+						: '<a href="/Users/DownloadTaskFile?taskId=' + encodeURIComponent(data.taskId || '') + '" class="btn btn-sm btn-outline-info">📎 ' + data.attachmentName + '</a>')
+					: '';
+
+				const tokenInput = document.querySelector('input[name="__RequestVerificationToken"]');
+				const tokenValue = tokenInput ? tokenInput.value : '';
+				const archiveForm = data.logId
+					? '<form action="/Users/ArchiveSubmission" method="post" class="d-inline">' +
+					(tokenValue ? '<input type="hidden" name="__RequestVerificationToken" value="' + tokenValue + '" />' : '') +
+					'<input type="hidden" name="logId" value="' + (data.logId || '') + '" />' +
+					'<button type="submit" class="btn btn-sm btn-outline-light">Archive</button>' +
+					'</form>'
+					: '';
+
+				row.innerHTML =
+					'<td><div class="fw-semibold">' + (data.employeeName || 'Employee') + '</div><div class="small text-secondary">' + (data.employeeEmail || '') + '</div></td>' +
+					'<td><div class="fw-semibold">' + (data.taskTitle || '') + '</div><div class="small text-secondary">' + (data.department || '') + ' · ' + (data.priority || '') + '</div></td>' +
+					'<td><div>' + (data.completedDate || '') + '</div><div class="small text-secondary">' + (data.completedTime || '') + '</div></td>' +
+					'<td class="text-end"><div class="d-inline-flex gap-1">' + fileLink + archiveForm + '</div></td>';
+
+				tbody.prepend(row);
+				while (tbody.children.length > maxRows) {
+					tbody.removeChild(tbody.lastElementChild);
+				}
+				filterCompletedRows();
+			};
+		})();
+	</script>
+}

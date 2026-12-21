@@ -24,7 +24,14 @@ namespace UserApplication.Models
 
         public DateTime DueDate { get; set; } = DateTime.Today.AddDays(7);
 
+        // Deliverable file upload metadata
+        public string? AttachmentFileName { get; set; }
+        public string? AttachmentStoredName { get; set; }
+
+        // Audit metadata for Admin submission feed
+        public string? AssignedByAdminId { get; set; }
+        public DateTime? CompletedAt { get; set; }
+
         public User? User { get; set; }
     }
 }
-
