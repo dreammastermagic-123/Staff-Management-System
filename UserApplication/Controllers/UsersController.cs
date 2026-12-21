@@ -1,10 +1,10 @@
 ﻿using System.Security.Claims;
-using Microsoft.AspNetCore.Authentication;
-using Microsoft.AspNetCore.Authentication.Cookies;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.SignalR;
 using Microsoft.EntityFrameworkCore;
+using UserApplication.Hubs;
 using UserApplication.Models;
 
 namespace UserApplication.Controllers
@@ -12,13 +12,29 @@ namespace UserApplication.Controllers
     [Authorize]
     public class UsersController : Controller
     {
+        private const int DashboardRecentLogLimit = 15;
+
+        private static readonly string[] AllowedTaskExtensions =
+        {
+            ".pdf", ".doc", ".docx", ".xls", ".xlsx", ".png", ".jpg", ".jpeg", ".zip", ".txt"
+        };
+        private const long MaxTaskFileSize = 10 * 1024 * 1024; // 10 MB
+
         private readonly ApplicationDbContext _context;
         private readonly IPasswordHasher<User> _passwordHasher;
+        private readonly IHubContext<PresenceHub> _hubContext;
+        private readonly IWebHostEnvironment _env;
 
-        public UsersController(ApplicationDbContext context, IPasswordHasher<User> passwordHasher)
+        public UsersController(
+            ApplicationDbContext context,
+            IPasswordHasher<User> passwordHasher,
+            IHubContext<PresenceHub> hubContext,
+            IWebHostEnvironment env)
         {
             _context = context;
             _passwordHasher = passwordHasher;
+            _hubContext = hubContext;
+            _env = env;
         }
 
         private string? CurrentUserId => User.FindFirstValue(ClaimTypes.NameIdentifier);
@@ -37,6 +53,12 @@ namespace UserApplication.Controllers
             ViewBag.CurrentUserId = userId;
             ViewBag.SearchQuery = searchQuery;
 
+            var today = DateTime.UtcNow.Date;
+            ViewBag.TodayAttendance = await _context.AttendanceRecords
+                .AsNoTracking()
+                .Where(a => a.Date == today)
+                .ToDictionaryAsync(a => a.UserId);
+
             if (IsAdmin)
             {
                 var query = _context.Users.AsQueryable();
@@ -45,19 +67,18 @@ namespace UserApplication.Controllers
                 {
                     string term = searchQuery.Trim().ToLower();
                     query = query.Where(u =>
-                    u.Name.ToLower().Contains(term) ||
-                    u.Email.ToLower().Contains(term) ||
-                    u.Role.ToLower().Contains(term));
+                        u.Name.ToLower().Contains(term) ||
+                        u.Email.ToLower().Contains(term) ||
+                        u.Role.ToLower().Contains(term));
                 }
 
                 var filteredUsers = await query.OrderBy(u => u.Name).ToListAsync();
                 return View(filteredUsers);
             }
 
-            // Employees only see their own record
             var ownRecord = await _context.Users
-            .Where(u => u.Id == userId)
-            .ToListAsync();
+                .Where(u => u.Id == userId)
+                .ToListAsync();
 
             return View(ownRecord);
         }
@@ -82,289 +103,139 @@ namespace UserApplication.Controllers
                 return NotFound();
             }
 
-            var tasks = await _context.CompanyTasks
-            .Where(t => t.UserId == id)
-            .OrderBy(t => t.Status == "Completed")
-            .ThenBy(t => t.DueDate)
-            .ToListAsync();
+            var allUserTasks = await _context.CompanyTasks
+                .Where(t => t.UserId == id)
+                .OrderBy(t => t.DueDate)
+                .ToListAsync();
 
+            var activeTasks = IsAdmin
+                ? allUserTasks.OrderBy(t => t.Status == "Completed").ThenBy(t => t.DueDate).ToList()
+                : allUserTasks.Where(t => t.Status != "Completed").OrderBy(t => t.DueDate).ToList();
+
+            ViewBag.TotalTaskCount = allUserTasks.Count;
+            ViewBag.CompletedTaskCount = allUserTasks.Count(t => t.Status == "Completed");
+            ViewBag.InProgressTaskCount = allUserTasks.Count(t => t.Status == "In Progress");
+            ViewBag.PendingTaskCount = allUserTasks.Count(t => t.Status == "Pending");
+
+            var today = DateTime.UtcNow.Date;
             ViewBag.IsAdmin = IsAdmin;
+            ViewBag.IsOwnProfile = id == CurrentUserId;
+            ViewBag.TodayAttendance = await _context.AttendanceRecords
+                .AsNoTracking()
+                .Where(a => a.Date == today)
+                .Include(a => a.User)
+                .OrderByDescending(a => a.IsOnline)
+                .ThenBy(a => a.FirstSeenAt)
+                .ToListAsync();
+
+            if (IsAdmin)
+            {
+                ViewBag.AssignableUsers = await _context.Users
+                    .AsNoTracking()
+                    .OrderBy(u => u.Name)
+                    .ToListAsync();
+
+                // Backfill immutable logs for any completed tasks submitted before logging existed
+                var missingLogTasks = await _context.CompanyTasks
+                    .AsNoTracking()
+                    .Include(t => t.User)
+                    .Where(t => t.Status == "Completed" &&
+                                !_context.TaskCompletionLogs.Any(l => l.SourceTaskId == t.Id))
+                    .ToListAsync();
+
+                if (missingLogTasks.Count > 0)
+                {
+                    var fallbackAdminId = CurrentUserId ?? (await _context.Users.FirstOrDefaultAsync(u => u.Role == "Admin"))?.Id;
+
+                    foreach (var t in missingLogTasks)
+                    {
+                        _context.TaskCompletionLogs.Add(new TaskCompletionLog
+                        {
+                            SourceTaskId = t.Id,
+                            EmployeeId = t.UserId,
+                            EmployeeName = t.User?.Name ?? "Employee",
+                            EmployeeEmail = t.User?.Email ?? string.Empty,
+                            AdminId = !string.IsNullOrWhiteSpace(t.AssignedByAdminId) ? t.AssignedByAdminId : fallbackAdminId,
+                            TaskTitle = t.Title,
+                            Department = t.Department,
+                            Priority = t.Priority,
+                            CompletedAt = t.CompletedAt ?? DateTime.UtcNow,
+                            AttachmentFileName = t.AttachmentFileName,
+                            AttachmentStoredName = t.AttachmentStoredName,
+                            IsArchived = false
+                        });
+                    }
+
+                    await _context.SaveChangesAsync();
+                }
+
+                var baseLogsQuery = _context.TaskCompletionLogs
+                    .AsNoTracking()
+                    .Where(l => !l.IsArchived);
+
+                ViewBag.TotalActiveLogCount = await baseLogsQuery.CountAsync();
+                ViewBag.DashboardLogLimit = DashboardRecentLogLimit;
+
+                var recentLogs = await baseLogsQuery
+                    .OrderByDescending(l => l.CompletedAt)
+                    .Take(DashboardRecentLogLimit)
+                    .ToListAsync();
+
+                ViewBag.CompletedLogs = recentLogs;
+            }
 
             var viewModel = new UserWorkspaceViewModel
             {
                 User = user,
-                Tasks = tasks
+                Tasks = activeTasks
             };
 
             return View(viewModel);
         }
 
-        // GET: /Users/Create (Admin only)
-        public IActionResult Create()
-        {
-            if (!IsAdmin)
-            {
-                TempData["ErrorMessage"] = "Only Admins can create new user accounts.";
-                return RedirectToAction(nameof(Index));
-            }
-
-            return View(new User { Role = "Employee" });
-        }
-
-        // POST: /Users/Create (Admin only)
-        [HttpPost]
-        [ValidateAntiForgeryToken]
-        public async Task<IActionResult> Create(User user)
-        {
-            if (!IsAdmin)
-            {
-                TempData["ErrorMessage"] = "Only Admins can create new user accounts.";
-                return RedirectToAction(nameof(Index));
-            }
-
-            ModelState.Remove(nameof(user.Id));
-            ModelState.Remove(nameof(user.Role));
-
-            if (!ModelState.IsValid)
-            {
-                return View(user);
-            }
-
-            string cleanEmail = user.Email.Trim();
-            bool emailExists = await _context.Users.AnyAsync(u => u.Email == cleanEmail);
-            if (emailExists)
-            {
-                ModelState.AddModelError(nameof(user.Email), "A user with this email already exists.");
-                return View(user);
-            }
-
-            user.Id = Guid.NewGuid().ToString();
-            user.Name = user.Name.Trim();
-            user.Email = cleanEmail;
-            user.Role = string.Equals(user.Role, "Admin", StringComparison.OrdinalIgnoreCase)
-            ? "Admin"
-            : "Employee";
-            user.Password = _passwordHasher.HashPassword(user, user.Password);
-
-            _context.Users.Add(user);
-            await _context.SaveChangesAsync();
-
-            TempData["SuccessMessage"] = "User created successfully.";
-            return RedirectToAction(nameof(Index));
-        }
-
-        // GET: /Users/Edit/{id} (Admin only, for other employees)
-        public async Task<IActionResult> Edit(string id)
-        {
-            if (!IsAdmin)
-            {
-                TempData["ErrorMessage"] = "Edit access is available only to Admins.";
-                return RedirectToAction(nameof(Index));
-            }
-
-            if (string.IsNullOrWhiteSpace(id))
-            {
-                return NotFound();
-            }
-
-            if (id == CurrentUserId)
-            {
-                TempData["ErrorMessage"] = "Admins cannot edit their own account from the directory.";
-                return RedirectToAction(nameof(Index));
-            }
-
-            var user = await _context.Users.FindAsync(id);
-            if (user == null)
-            {
-                return NotFound();
-            }
-
-            // Clear password hash before passing model to form
-            user.Password = string.Empty;
-            return View(user);
-        }
-
-        // POST: /Users/Edit/{id} (Admin only, for other employees)
-        [HttpPost]
-        [ValidateAntiForgeryToken]
-        public async Task<IActionResult> Edit(string id, User user)
-        {
-            if (!IsAdmin)
-            {
-                TempData["ErrorMessage"] = "Edit access is available only to Admins.";
-                return RedirectToAction(nameof(Index));
-            }
-
-            if (id != user.Id)
-            {
-                return NotFound();
-            }
-
-            if (id == CurrentUserId)
-            {
-                TempData["ErrorMessage"] = "Admins cannot edit their own account from the directory.";
-                return RedirectToAction(nameof(Index));
-            }
-
-            // Optional password on edit & server-side role preservation/normalization
-            ModelState.Remove(nameof(user.Password));
-            ModelState.Remove(nameof(user.Role));
-
-            if (!ModelState.IsValid)
-            {
-                return View(user);
-            }
-
-            var existing = await _context.Users.FirstOrDefaultAsync(u => u.Id == id);
-            if (existing == null)
-            {
-                return NotFound();
-            }
-
-            existing.Name = user.Name.Trim();
-            existing.Email = user.Email.Trim();
-
-            if (!string.IsNullOrWhiteSpace(user.Role))
-            {
-                existing.Role = string.Equals(user.Role, "Admin", StringComparison.OrdinalIgnoreCase)
-                ? "Admin"
-                : "Employee";
-            }
-
-            if (!string.IsNullOrWhiteSpace(user.Password))
-            {
-                existing.Password = _passwordHasher.HashPassword(existing, user.Password);
-            }
-
-            await _context.SaveChangesAsync();
-            TempData["SuccessMessage"] = "Employee record updated.";
-            return RedirectToAction(nameof(Index));
-        }
-
-        // GET: /Users/Delete/{id}
-        public async Task<IActionResult> Delete(string id)
-        {
-            if (string.IsNullOrWhiteSpace(id))
-            {
-                return NotFound();
-            }
-
-            // Employees can only delete their own record
-            if (!IsAdmin && id != CurrentUserId)
-            {
-                TempData["ErrorMessage"] = "You can only delete your own account.";
-                return RedirectToAction(nameof(Index));
-            }
-
-            // Admin cannot delete their own active record
-            if (IsAdmin && id == CurrentUserId)
-            {
-                TempData["ErrorMessage"] = "You cannot delete the Admin account you are currently logged in with.";
-                return RedirectToAction(nameof(Index));
-            }
-
-            var user = await _context.Users.FirstOrDefaultAsync(u => u.Id == id);
-            if (user == null)
-            {
-                return NotFound();
-            }
-
-            return View(user);
-        }
-
-        // POST: /Users/Delete/{id}
-        [HttpPost, ActionName("Delete")]
-        [ValidateAntiForgeryToken]
-        public async Task<IActionResult> DeleteConfirmed(string id)
-        {
-            if (string.IsNullOrWhiteSpace(id))
-            {
-                return NotFound();
-            }
-
-            if (!IsAdmin && id != CurrentUserId)
-            {
-                TempData["ErrorMessage"] = "You can only delete your own account.";
-                return RedirectToAction(nameof(Index));
-            }
-
-            if (IsAdmin && id == CurrentUserId)
-            {
-                TempData["ErrorMessage"] = "You cannot delete your active Admin account.";
-                return RedirectToAction(nameof(Index));
-            }
-
-            var user = await _context.Users.FirstOrDefaultAsync(u => u.Id == id);
-            if (user == null)
-            {
-                return RedirectToAction(nameof(Index));
-            }
-
-            if (string.Equals(user.Role, "Admin", StringComparison.OrdinalIgnoreCase))
-            {
-                int adminCount = await _context.Users.CountAsync(u => u.Role == "Admin");
-                if (adminCount <= 1)
-                {
-                    TempData["ErrorMessage"] = "At least one Admin account must remain in the system.";
-                    return RedirectToAction(nameof(Index));
-                }
-            }
-
-            bool deletingSelf = id == CurrentUserId;
-
-            var relatedTasks = _context.CompanyTasks.Where(t => t.UserId == id);
-            _context.CompanyTasks.RemoveRange(relatedTasks);
-            _context.Users.Remove(user);
-            await _context.SaveChangesAsync();
-
-            if (deletingSelf)
-            {
-                await HttpContext.SignOutAsync(CookieAuthenticationDefaults.AuthenticationScheme);
-                return RedirectToAction("Login", "Account");
-            }
-
-            TempData["SuccessMessage"] = "Record deleted.";
-            return RedirectToAction(nameof(Index));
-        }
-
         // POST: /Users/AssignTask
         [HttpPost]
+        [Authorize(Roles = "Admin")]
         [ValidateAntiForgeryToken]
-        public async Task<IActionResult> AssignTask(string userId, string title, string department, string priority, DateTime? dueDate)
+        public async Task<IActionResult> AssignTask(
+            string userId,
+            string title,
+            string? department,
+            string? priority,
+            DateTime? dueDate,
+            string? returnToUserId = null)
         {
-            if (string.IsNullOrWhiteSpace(userId))
+            if (string.IsNullOrWhiteSpace(userId) || string.IsNullOrWhiteSpace(title))
             {
-                return NotFound();
+                TempData["ErrorMessage"] = "Select an employee and enter a task title.";
+                return RedirectToAction(nameof(Details), new { id = returnToUserId ?? CurrentUserId ?? userId });
             }
 
-            if (!IsAdmin && userId != CurrentUserId)
+            var assignee = await _context.Users.FirstOrDefaultAsync(u => u.Id == userId);
+            if (assignee == null)
             {
-                TempData["ErrorMessage"] = "You can only manage tasks in your own workspace.";
-                return RedirectToAction(nameof(Index));
-            }
-
-            if (string.IsNullOrWhiteSpace(title))
-            {
-                TempData["ErrorMessage"] = "Task title is required.";
-                return RedirectToAction(nameof(Details), new { id = userId });
+                TempData["ErrorMessage"] = "Selected employee was not found.";
+                return RedirectToAction(nameof(Details), new { id = returnToUserId ?? CurrentUserId });
             }
 
             var task = new CompanyTask
             {
-                Id = Guid.NewGuid().ToString(),
-                UserId = userId,
+                UserId = assignee.Id,
+                AssignedByAdminId = CurrentUserId,
                 Title = title.Trim(),
-                Department = string.IsNullOrWhiteSpace(department) ? "Operations" : department,
-                Priority = string.IsNullOrWhiteSpace(priority) ? "Medium" : priority,
+                Department = string.IsNullOrWhiteSpace(department) ? "Operations" : department.Trim(),
+                Priority = string.IsNullOrWhiteSpace(priority) ? "Medium" : priority.Trim(),
                 Status = "Pending",
-                DueDate = dueDate ?? DateTime.Today.AddDays(7)
+                DueDate = (dueDate ?? DateTime.Today.AddDays(7)).Date
             };
 
             _context.CompanyTasks.Add(task);
             await _context.SaveChangesAsync();
 
-            TempData["SuccessMessage"] = "Task assigned.";
-            return RedirectToAction(nameof(Details), new { id = userId });
+            TempData["SuccessMessage"] = $"Assigned '{task.Title}' to {assignee.Name}.";
+
+            var targetId = !string.IsNullOrWhiteSpace(returnToUserId) ? returnToUserId : assignee.Id;
+            return RedirectToAction(nameof(Details), new { id = targetId });
         }
 
         // POST: /Users/UpdateTaskStatus
@@ -372,46 +243,338 @@ namespace UserApplication.Controllers
         [ValidateAntiForgeryToken]
         public async Task<IActionResult> UpdateTaskStatus(string taskId, string userId, string status)
         {
-            if (!IsAdmin && userId != CurrentUserId)
+            var task = await _context.CompanyTasks.FirstOrDefaultAsync(t => t.Id == taskId);
+            if (task == null)
             {
-                TempData["ErrorMessage"] = "You can only update tasks in your own workspace.";
-                return RedirectToAction(nameof(Index));
+                return NotFound();
             }
 
-            string[] allowedStatuses = { "Pending", "In Progress", "Completed" };
-            string safeStatus = allowedStatuses.Contains(status) ? status : "Pending";
+            if (!IsAdmin && task.UserId != CurrentUserId)
+            {
+                return Forbid();
+            }
 
+            task.Status = status == "In Progress" ? "In Progress" : "Pending";
+            await _context.SaveChangesAsync();
+
+            TempData["SuccessMessage"] = $"Task moved to {task.Status}.";
+            return RedirectToAction(nameof(Details), new { id = userId });
+        }
+
+        // POST: /Users/SubmitTask
+        [HttpPost]
+        [ValidateAntiForgeryToken]
+        public async Task<IActionResult> SubmitTask(string taskId, string userId, IFormFile? file)
+        {
+            var task = await _context.CompanyTasks
+                .Include(t => t.User)
+                .FirstOrDefaultAsync(t => t.Id == taskId);
+
+            if (task == null)
+            {
+                return NotFound();
+            }
+
+            if (!IsAdmin && task.UserId != CurrentUserId)
+            {
+                return Forbid();
+            }
+
+            if (file != null && file.Length > 0)
+            {
+                var saved = await SaveTaskAttachmentAsync(file);
+                if (saved == null)
+                {
+                    TempData["ErrorMessage"] = "Unsupported file type or file exceeds 10 MB.";
+                    return RedirectToAction(nameof(Details), new { id = userId });
+                }
+
+                task.AttachmentFileName = saved.Value.OriginalName;
+                task.AttachmentStoredName = saved.Value.StoredName;
+            }
+
+            task.Status = "Completed";
+            task.CompletedAt = DateTime.UtcNow;
+            await _context.SaveChangesAsync();
+
+            var employee = task.User ?? await _context.Users.FirstOrDefaultAsync(u => u.Id == task.UserId);
+            var adminId = !string.IsNullOrWhiteSpace(task.AssignedByAdminId)
+                ? task.AssignedByAdminId
+                : (await _context.Users.FirstOrDefaultAsync(u => u.Role == "Admin"))?.Id;
+
+            var log = new TaskCompletionLog
+            {
+                SourceTaskId = task.Id,
+                EmployeeId = task.UserId,
+                EmployeeName = employee?.Name ?? "Employee",
+                EmployeeEmail = employee?.Email ?? string.Empty,
+                AdminId = adminId,
+                TaskTitle = task.Title,
+                Department = task.Department,
+                Priority = task.Priority,
+                CompletedAt = task.CompletedAt.Value,
+                AttachmentFileName = task.AttachmentFileName,
+                AttachmentStoredName = task.AttachmentStoredName
+            };
+
+            _context.TaskCompletionLogs.Add(log);
+            await _context.SaveChangesAsync();
+
+            await NotifyAssigningAdminAsync(log);
+
+            TempData["SuccessMessage"] = $"Submitted '{task.Title}' to your admin.";
+            return RedirectToAction(nameof(Details), new { id = userId });
+        }
+
+        // GET: /Users/DownloadTaskFile?taskId=...
+        [HttpGet]
+        public async Task<IActionResult> DownloadTaskFile(string taskId)
+        {
+            var task = await _context.CompanyTasks.FirstOrDefaultAsync(t => t.Id == taskId);
+            if (task == null || string.IsNullOrEmpty(task.AttachmentStoredName))
+            {
+                return NotFound();
+            }
+
+            if (!IsAdmin && task.UserId != CurrentUserId)
+            {
+                return Forbid();
+            }
+
+            var filePath = Path.Combine(_env.WebRootPath, "uploads", "tasks", task.AttachmentStoredName);
+            if (!System.IO.File.Exists(filePath))
+            {
+                return NotFound();
+            }
+
+            var bytes = await System.IO.File.ReadAllBytesAsync(filePath);
+            return File(bytes, "application/octet-stream", task.AttachmentFileName ?? task.AttachmentStoredName);
+        }
+
+        // GET: /Users/SubmissionArchive
+        [HttpGet]
+        [Authorize(Roles = "Admin")]
+        public async Task<IActionResult> SubmissionArchive(
+            string? search,
+            string? employeeId,
+            DateTime? fromDate,
+            DateTime? toDate,
+            bool includeArchived = false,
+            int page = 1,
+            int pageSize = 25)
+        {
+            page = Math.Max(1, page);
+            pageSize = Math.Clamp(pageSize, 10, 100);
+
+            var query = _context.TaskCompletionLogs
+                .AsNoTracking()
+                .AsQueryable();
+
+            if (!includeArchived)
+            {
+                query = query.Where(l => !l.IsArchived);
+            }
+
+            if (!string.IsNullOrWhiteSpace(employeeId))
+            {
+                query = query.Where(l => l.EmployeeId == employeeId);
+            }
+
+            if (fromDate.HasValue)
+            {
+                var startUtc = DateTime.SpecifyKind(fromDate.Value.Date, DateTimeKind.Local).ToUniversalTime();
+                query = query.Where(l => l.CompletedAt >= startUtc);
+            }
+
+            if (toDate.HasValue)
+            {
+                var endExclusiveUtc = DateTime.SpecifyKind(toDate.Value.Date.AddDays(1), DateTimeKind.Local).ToUniversalTime();
+                query = query.Where(l => l.CompletedAt < endExclusiveUtc);
+            }
+
+            if (!string.IsNullOrWhiteSpace(search))
+            {
+                string term = $"%{search.Trim()}%";
+                query = query.Where(l =>
+                    EF.Functions.Like(l.TaskTitle, term) ||
+                    EF.Functions.Like(l.Department, term) ||
+                    EF.Functions.Like(l.EmployeeName, term) ||
+                    EF.Functions.Like(l.EmployeeEmail, term));
+            }
+
+            var totalCount = await query.CountAsync();
+            var logs = await query
+                .OrderByDescending(l => l.CompletedAt)
+                .Skip((page - 1) * pageSize)
+                .Take(pageSize)
+                .ToListAsync();
+
+            var employees = await _context.Users
+                .AsNoTracking()
+                .OrderBy(u => u.Name)
+                .ToListAsync();
+
+            return View(new SubmissionArchiveViewModel
+            {
+                Logs = logs,
+                Employees = employees,
+                Search = search,
+                EmployeeId = employeeId,
+                FromDate = fromDate,
+                ToDate = toDate,
+                IncludeArchived = includeArchived,
+                Page = page,
+                PageSize = pageSize,
+                TotalCount = totalCount
+            });
+        }
+
+        // POST: /Users/ArchiveSubmission
+        [HttpPost]
+        [Authorize(Roles = "Admin")]
+        [ValidateAntiForgeryToken]
+        public async Task<IActionResult> ArchiveSubmission(string logId, string? returnUrl = null)
+        {
+            var log = await _context.TaskCompletionLogs.FirstOrDefaultAsync(l => l.Id == logId);
+            if (log != null && !log.IsArchived)
+            {
+                log.IsArchived = true;
+                log.ArchivedAt = DateTime.UtcNow;
+                await _context.SaveChangesAsync();
+                TempData["SuccessMessage"] = $"Archived '{log.TaskTitle}' (audit record preserved).";
+            }
+
+            if (!string.IsNullOrWhiteSpace(returnUrl) && Url.IsLocalUrl(returnUrl))
+            {
+                return Redirect(returnUrl);
+            }
+
+            return RedirectToAction(nameof(Details), new { id = CurrentUserId });
+        }
+
+        // POST: /Users/RestoreSubmission
+        [HttpPost]
+        [Authorize(Roles = "Admin")]
+        [ValidateAntiForgeryToken]
+        public async Task<IActionResult> RestoreSubmission(string logId, string? returnUrl = null)
+        {
+            var log = await _context.TaskCompletionLogs.FirstOrDefaultAsync(l => l.Id == logId);
+            if (log != null && log.IsArchived)
+            {
+                log.IsArchived = false;
+                log.ArchivedAt = null;
+                await _context.SaveChangesAsync();
+                TempData["SuccessMessage"] = $"Restored '{log.TaskTitle}' to active submissions.";
+            }
+
+            if (!string.IsNullOrWhiteSpace(returnUrl) && Url.IsLocalUrl(returnUrl))
+            {
+                return Redirect(returnUrl);
+            }
+
+            return RedirectToAction(nameof(SubmissionArchive));
+        }
+
+        // GET: /Users/DownloadSubmissionFile?logId=...
+        [HttpGet]
+        [Authorize(Roles = "Admin")]
+        public async Task<IActionResult> DownloadSubmissionFile(string logId)
+        {
+            var log = await _context.TaskCompletionLogs.FirstOrDefaultAsync(l => l.Id == logId);
+            if (log == null || string.IsNullOrEmpty(log.AttachmentStoredName))
+            {
+                return NotFound();
+            }
+
+            var filePath = Path.Combine(_env.WebRootPath, "uploads", "tasks", log.AttachmentStoredName);
+            if (!System.IO.File.Exists(filePath))
+            {
+                return NotFound();
+            }
+
+            var bytes = await System.IO.File.ReadAllBytesAsync(filePath);
+            return File(bytes, "application/octet-stream", log.AttachmentFileName ?? log.AttachmentStoredName);
+        }
+
+        // POST: /Users/DeleteTask (Admin only — guarded by TaskCompletionLogs)
+        [HttpPost]
+        [Authorize(Roles = "Admin")]
+        [ValidateAntiForgeryToken]
+        public async Task<IActionResult> DeleteTask(string taskId, string userId)
+        {
             var task = await _context.CompanyTasks.FirstOrDefaultAsync(t => t.Id == taskId);
             if (task != null)
             {
-                task.Status = safeStatus;
+                if (!string.IsNullOrEmpty(task.AttachmentStoredName))
+                {
+                    bool referencedByLog = await _context.TaskCompletionLogs
+                        .AnyAsync(l => l.AttachmentStoredName == task.AttachmentStoredName);
+
+                    if (!referencedByLog)
+                    {
+                        var filePath = Path.Combine(_env.WebRootPath, "uploads", "tasks", task.AttachmentStoredName);
+                        if (System.IO.File.Exists(filePath))
+                        {
+                            System.IO.File.Delete(filePath);
+                        }
+                    }
+                }
+
+                _context.CompanyTasks.Remove(task);
                 await _context.SaveChangesAsync();
-                TempData["SuccessMessage"] = $"Task marked as {safeStatus}.";
+                TempData["SuccessMessage"] = "Task removed (completed submission log preserved).";
             }
 
             return RedirectToAction(nameof(Details), new { id = userId });
         }
 
-        // POST: /Users/DeleteTask
-        [HttpPost]
-        [ValidateAntiForgeryToken]
-        public async Task<IActionResult> DeleteTask(string taskId, string userId)
+        private async Task<(string OriginalName, string StoredName)?> SaveTaskAttachmentAsync(IFormFile file)
         {
-            if (!IsAdmin && userId != CurrentUserId)
+            if (file.Length <= 0 || file.Length > MaxTaskFileSize)
             {
-                TempData["ErrorMessage"] = "You can only remove tasks in your own workspace.";
-                return RedirectToAction(nameof(Index));
+                return null;
             }
 
-            var task = await _context.CompanyTasks.FirstOrDefaultAsync(t => t.Id == taskId);
-            if (task != null)
+            var ext = Path.GetExtension(file.FileName).ToLowerInvariant();
+            if (!AllowedTaskExtensions.Contains(ext))
             {
-                _context.CompanyTasks.Remove(task);
-                await _context.SaveChangesAsync();
-                TempData["SuccessMessage"] = "Task removed.";
+                return null;
             }
 
-            return RedirectToAction(nameof(Details), new { id = userId });
+            var uploadsDir = Path.Combine(_env.WebRootPath, "uploads", "tasks");
+            Directory.CreateDirectory(uploadsDir);
+
+            var originalName = Path.GetFileName(file.FileName);
+            var storedName = $"{Guid.NewGuid():N}{ext}";
+            var fullPath = Path.Combine(uploadsDir, storedName);
+
+            await using var stream = new FileStream(fullPath, FileMode.Create);
+            await file.CopyToAsync(stream);
+
+            return (originalName, storedName);
+        }
+
+        private async Task NotifyAssigningAdminAsync(TaskCompletionLog log)
+        {
+            if (string.IsNullOrWhiteSpace(log.AdminId))
+            {
+                return;
+            }
+
+            var local = log.CompletedAt.ToLocalTime();
+            await _hubContext.Clients.User(log.AdminId).SendAsync("TaskSubmitted", new
+            {
+                logId = log.Id,
+                taskId = log.SourceTaskId,
+                employeeName = log.EmployeeName,
+                employeeEmail = log.EmployeeEmail,
+                taskTitle = log.TaskTitle,
+                department = log.Department,
+                priority = log.Priority,
+                completedDate = local.ToString("yyyy-MM-dd"),
+                completedTime = local.ToString("HH:mm"),
+                attachmentName = log.AttachmentFileName
+            });
         }
     }
 }

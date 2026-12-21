@@ -2,8 +2,10 @@ using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Authentication.Cookies;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.SignalR;
 using Microsoft.EntityFrameworkCore;
 using System.Security.Claims;
+using UserApplication.Hubs;
 using UserApplication.Models;
 
 namespace UserApplication.Controllers
@@ -13,15 +15,18 @@ namespace UserApplication.Controllers
         private readonly ApplicationDbContext _context;
         private readonly IPasswordHasher<User> _passwordHasher;
         private readonly IConfiguration _configuration;
+        private readonly IHubContext<PresenceHub> _hubContext;
 
         public AccountController(
             ApplicationDbContext context,
             IPasswordHasher<User> passwordHasher,
-            IConfiguration configuration)
+            IConfiguration configuration,
+            IHubContext<PresenceHub> hubContext)
         {
             _context = context;
             _passwordHasher = passwordHasher;
             _configuration = configuration;
+            _hubContext = hubContext;
         }
 
         [HttpGet]
@@ -164,6 +169,23 @@ namespace UserApplication.Controllers
         [ValidateAntiForgeryToken]
         public async Task<IActionResult> Logout()
         {
+            var userId = User.FindFirstValue(ClaimTypes.NameIdentifier);
+            if (!string.IsNullOrWhiteSpace(userId))
+            {
+                var today = DateTime.UtcNow.Date;
+                var record = await _context.AttendanceRecords
+                    .FirstOrDefaultAsync(a => a.UserId == userId && a.Date == today);
+
+                if (record != null)
+                {
+                    record.IsOnline = false;
+                    record.LastSeenAt = DateTime.UtcNow;
+                    await _context.SaveChangesAsync();
+                }
+
+                await _hubContext.Clients.Group("Admins").SendAsync("UserStatusChanged", userId, false);
+            }
+
             await HttpContext.SignOutAsync(CookieAuthenticationDefaults.AuthenticationScheme);
             return RedirectToAction(nameof(Login));
         }
@@ -247,7 +269,5 @@ namespace UserApplication.Controllers
                 CookieAuthenticationDefaults.AuthenticationScheme,
                 new ClaimsPrincipal(identity));
         }
-
-
     }
 }
