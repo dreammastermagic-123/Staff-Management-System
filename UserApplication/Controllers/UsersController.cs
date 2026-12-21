@@ -83,6 +83,207 @@ namespace UserApplication.Controllers
             return View(ownRecord);
         }
 
+        // GET: /Users/Create
+        [HttpGet]
+        [Authorize(Roles = "Admin")]
+        public IActionResult Create()
+        {
+            return View(new User { Role = "Employee" });
+        }
+
+        // POST: /Users/Create
+        [HttpPost]
+        [Authorize(Roles = "Admin")]
+        [ValidateAntiForgeryToken]
+        public async Task<IActionResult> Create(User model, string password)
+        {
+            if (string.IsNullOrWhiteSpace(model.Name) ||
+                string.IsNullOrWhiteSpace(model.Email) ||
+                string.IsNullOrWhiteSpace(password))
+            {
+                ModelState.AddModelError(string.Empty, "Name, email, and password are required.");
+                return View(model);
+            }
+
+            if (password.Length < 6)
+            {
+                ModelState.AddModelError(string.Empty, "Password must be at least 6 characters.");
+                return View(model);
+            }
+
+            var normalizedEmail = model.Email.Trim().ToLowerInvariant();
+            bool emailExists = await _context.Users
+                .AnyAsync(u => u.Email.ToLower() == normalizedEmail);
+
+            if (emailExists)
+            {
+                ModelState.AddModelError(nameof(model.Email), "An account with this email already exists.");
+                return View(model);
+            }
+
+            var user = new User
+            {
+                Id = Guid.NewGuid().ToString(),
+                Name = model.Name.Trim(),
+                Email = model.Email.Trim(),
+                Role = model.Role == "Admin" ? "Admin" : "Employee"
+            };
+            user.Password = _passwordHasher.HashPassword(user, password);
+
+            _context.Users.Add(user);
+            await _context.SaveChangesAsync();
+
+            TempData["SuccessMessage"] = $"Created {user.Role.ToLower()} account for {user.Name}.";
+            return RedirectToAction(nameof(Index));
+        }
+
+        // GET: /Users/Edit/{id}
+        [HttpGet]
+        [Authorize(Roles = "Admin")]
+        public async Task<IActionResult> Edit(string? id)
+        {
+            if (string.IsNullOrWhiteSpace(id))
+            {
+                return NotFound();
+            }
+
+            var user = await _context.Users.FirstOrDefaultAsync(u => u.Id == id);
+            if (user == null)
+            {
+                return NotFound();
+            }
+
+            return View(user);
+        }
+
+        // POST: /Users/Edit/{id}
+        [HttpPost]
+        [Authorize(Roles = "Admin")]
+        [ValidateAntiForgeryToken]
+        public async Task<IActionResult> Edit(string id, User model, string? newPassword)
+        {
+            if (id != model.Id)
+            {
+                return BadRequest();
+            }
+
+            if (string.IsNullOrWhiteSpace(model.Name) || string.IsNullOrWhiteSpace(model.Email))
+            {
+                ModelState.AddModelError(string.Empty, "Name and email are required.");
+                return View(model);
+            }
+
+            var user = await _context.Users.FirstOrDefaultAsync(u => u.Id == id);
+            if (user == null)
+            {
+                return NotFound();
+            }
+
+            var normalizedEmail = model.Email.Trim().ToLowerInvariant();
+            bool emailTaken = await _context.Users
+                .AnyAsync(u => u.Id != id && u.Email.ToLower() == normalizedEmail);
+
+            if (emailTaken)
+            {
+                ModelState.AddModelError(nameof(model.Email), "Another account already uses this email.");
+                return View(model);
+            }
+
+            user.Name = model.Name.Trim();
+            user.Email = model.Email.Trim();
+            user.Role = model.Role == "Admin" ? "Admin" : "Employee";
+
+            if (!string.IsNullOrWhiteSpace(newPassword))
+            {
+                if (newPassword.Length < 6)
+                {
+                    ModelState.AddModelError(string.Empty, "New password must be at least 6 characters.");
+                    return View(model);
+                }
+
+                user.Password = _passwordHasher.HashPassword(user, newPassword);
+            }
+
+            await _context.SaveChangesAsync();
+
+            TempData["SuccessMessage"] = $"Updated account for {user.Name}.";
+            return RedirectToAction(nameof(Index));
+        }
+
+        // GET: /Users/Delete/{id}
+        [HttpGet]
+        [Authorize(Roles = "Admin")]
+        public async Task<IActionResult> Delete(string? id)
+        {
+            if (string.IsNullOrWhiteSpace(id))
+            {
+                return NotFound();
+            }
+
+            if (id == CurrentUserId)
+            {
+                TempData["ErrorMessage"] = "You cannot delete the currently active admin account.";
+                return RedirectToAction(nameof(Index));
+            }
+
+            var user = await _context.Users
+                .AsNoTracking()
+                .FirstOrDefaultAsync(u => u.Id == id);
+
+            if (user == null)
+            {
+                return NotFound();
+            }
+
+            return View(user);
+        }
+
+        // POST: /Users/Delete/{id}
+        [HttpPost, ActionName("Delete")]
+        [Authorize(Roles = "Admin")]
+        [ValidateAntiForgeryToken]
+        public async Task<IActionResult> DeleteConfirmed(string id)
+        {
+            if (string.IsNullOrWhiteSpace(id))
+            {
+                return NotFound();
+            }
+
+            if (id == CurrentUserId)
+            {
+                TempData["ErrorMessage"] = "You cannot delete the currently active admin account.";
+                return RedirectToAction(nameof(Index));
+            }
+
+            var user = await _context.Users.FirstOrDefaultAsync(u => u.Id == id);
+            if (user == null)
+            {
+                return NotFound();
+            }
+
+            var attendanceRows = await _context.AttendanceRecords
+                .Where(a => a.UserId == id)
+                .ToListAsync();
+            if (attendanceRows.Count > 0)
+            {
+                _context.AttendanceRecords.RemoveRange(attendanceRows);
+            }
+
+            var taskRows = await _context.CompanyTasks
+                .Where(t => t.UserId == id)
+                .ToListAsync();
+            if (taskRows.Count > 0)
+            {
+                _context.CompanyTasks.RemoveRange(taskRows);
+            }
+
+            _context.Users.Remove(user);
+            await _context.SaveChangesAsync();
+
+            TempData["SuccessMessage"] = $"Deleted {user.Name} (submission logs preserved).";
+            return RedirectToAction(nameof(Index));
+        }
+
         // GET: /Users/Details/{id}
         public async Task<IActionResult> Details(string id)
         {

@@ -144,10 +144,13 @@
 										   class="btn btn-sm btn-outline-secondary ms-1">
 											Edit
 										</a>
-										<a asp-action="Delete" asp-route-id="@item.Id"
-										   class="btn btn-sm btn-outline-danger ms-1">
-											Delete
-										</a>
+										@if (item.Role != "Admin")
+										{
+											<a asp-action="Delete" asp-route-id="@item.Id"
+											   class="btn btn-sm btn-outline-danger ms-1">
+												Delete
+											</a>
+										}
 									}
 									else if (!isAdmin && isSelf)
 									{
