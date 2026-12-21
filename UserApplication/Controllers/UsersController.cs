@@ -59,8 +59,19 @@ namespace UserApplication.Controllers
                 .Where(a => a.Date == today)
                 .ToDictionaryAsync(a => a.UserId);
 
+            int adminCount = await _context.Users.CountAsync(u => u.Role == "Admin");
+            ViewBag.AdminCount = adminCount;
+
             if (IsAdmin)
             {
+                ViewBag.PendingDeletionRequests = await _context.AccountDeletionRequests
+                    .AsNoTracking()
+                    .Include(r => r.Employee)
+                    .Include(r => r.Votes)
+                    .Where(r => r.Status == "Pending")
+                    .OrderByDescending(r => r.CreatedAtUtc)
+                    .ToListAsync();
+
                 var query = _context.Users.AsQueryable();
 
                 if (!string.IsNullOrWhiteSpace(searchQuery))
@@ -76,11 +87,348 @@ namespace UserApplication.Controllers
                 return View(filteredUsers);
             }
 
+            ViewBag.MyDeletionRequest = await _context.AccountDeletionRequests
+                .AsNoTracking()
+                .Include(r => r.Votes)
+                .FirstOrDefaultAsync(r => r.EmployeeId == userId && r.Status == "Pending");
+
             var ownRecord = await _context.Users
                 .Where(u => u.Id == userId)
                 .ToListAsync();
 
             return View(ownRecord);
+        }
+
+        // GET: /Users/Create
+        [HttpGet]
+        [Authorize(Roles = "Admin")]
+        public IActionResult Create()
+        {
+            return View(new User { Role = "Employee" });
+        }
+
+        // POST: /Users/Create
+        [HttpPost]
+        [Authorize(Roles = "Admin")]
+        [ValidateAntiForgeryToken]
+        public async Task<IActionResult> Create(User model, string password)
+        {
+            if (string.IsNullOrWhiteSpace(model.Name) ||
+                string.IsNullOrWhiteSpace(model.Email) ||
+                string.IsNullOrWhiteSpace(password))
+            {
+                ModelState.AddModelError(string.Empty, "Name, email, and password are required.");
+                return View(model);
+            }
+
+            if (password.Length < 6)
+            {
+                ModelState.AddModelError(string.Empty, "Password must be at least 6 characters.");
+                return View(model);
+            }
+
+            var normalizedEmail = model.Email.Trim().ToLowerInvariant();
+            bool emailExists = await _context.Users
+                .AnyAsync(u => u.Email.ToLower() == normalizedEmail);
+
+            if (emailExists)
+            {
+                ModelState.AddModelError(nameof(model.Email), "An account with this email already exists.");
+                return View(model);
+            }
+
+            var user = new User
+            {
+                Id = Guid.NewGuid().ToString(),
+                Name = model.Name.Trim(),
+                Email = model.Email.Trim(),
+                Role = model.Role == "Admin" ? "Admin" : "Employee"
+            };
+            user.Password = _passwordHasher.HashPassword(user, password);
+
+            _context.Users.Add(user);
+            await _context.SaveChangesAsync();
+
+            TempData["SuccessMessage"] = $"Created {user.Role.ToLower()} account for {user.Name}.";
+            return RedirectToAction(nameof(Index));
+        }
+
+        // GET: /Users/Edit/{id}
+        [HttpGet]
+        [Authorize(Roles = "Admin")]
+        public async Task<IActionResult> Edit(string? id)
+        {
+            if (string.IsNullOrWhiteSpace(id))
+            {
+                return NotFound();
+            }
+
+            var user = await _context.Users.FirstOrDefaultAsync(u => u.Id == id);
+            if (user == null)
+            {
+                return NotFound();
+            }
+
+            return View(user);
+        }
+
+        // POST: /Users/Edit/{id}
+        [HttpPost]
+        [Authorize(Roles = "Admin")]
+        [ValidateAntiForgeryToken]
+        public async Task<IActionResult> Edit(string id, User model, string? newPassword)
+        {
+            if (id != model.Id)
+            {
+                return BadRequest();
+            }
+
+            if (string.IsNullOrWhiteSpace(model.Name) || string.IsNullOrWhiteSpace(model.Email))
+            {
+                ModelState.AddModelError(string.Empty, "Name and email are required.");
+                return View(model);
+            }
+
+            var user = await _context.Users.FirstOrDefaultAsync(u => u.Id == id);
+            if (user == null)
+            {
+                return NotFound();
+            }
+
+            var normalizedEmail = model.Email.Trim().ToLowerInvariant();
+            bool emailTaken = await _context.Users
+                .AnyAsync(u => u.Id != id && u.Email.ToLower() == normalizedEmail);
+
+            if (emailTaken)
+            {
+                ModelState.AddModelError(nameof(model.Email), "Another account already uses this email.");
+                return View(model);
+            }
+
+            user.Name = model.Name.Trim();
+            user.Email = model.Email.Trim();
+            user.Role = model.Role == "Admin" ? "Admin" : "Employee";
+
+            if (!string.IsNullOrWhiteSpace(newPassword))
+            {
+                if (newPassword.Length < 6)
+                {
+                    ModelState.AddModelError(string.Empty, "New password must be at least 6 characters.");
+                    return View(model);
+                }
+
+                user.Password = _passwordHasher.HashPassword(user, newPassword);
+            }
+
+            await _context.SaveChangesAsync();
+
+            TempData["SuccessMessage"] = $"Updated account for {user.Name}.";
+            return RedirectToAction(nameof(Index));
+        }
+
+        // GET: /Users/Delete/{id}
+        [HttpGet]
+        [Authorize(Roles = "Admin")]
+        public async Task<IActionResult> Delete(string? id)
+        {
+            if (string.IsNullOrWhiteSpace(id))
+            {
+                return NotFound();
+            }
+
+            if (id == CurrentUserId)
+            {
+                TempData["ErrorMessage"] = "You cannot delete the currently active admin account.";
+                return RedirectToAction(nameof(Index));
+            }
+
+            var user = await _context.Users
+                .AsNoTracking()
+                .FirstOrDefaultAsync(u => u.Id == id);
+
+            if (user == null)
+            {
+                return NotFound();
+            }
+
+            if (user.Role == "Admin")
+            {
+                TempData["ErrorMessage"] = "Admins cannot delete another admin account.";
+                return RedirectToAction(nameof(Index));
+            }
+
+            return View(user);
+        }
+
+        // POST: /Users/Delete/{id}
+        [HttpPost, ActionName("Delete")]
+        [Authorize(Roles = "Admin")]
+        [ValidateAntiForgeryToken]
+        public async Task<IActionResult> DeleteConfirmed(string id)
+        {
+            if (string.IsNullOrWhiteSpace(id))
+            {
+                return NotFound();
+            }
+
+            if (id == CurrentUserId)
+            {
+                TempData["ErrorMessage"] = "You cannot delete the currently active admin account.";
+                return RedirectToAction(nameof(Index));
+            }
+
+            var user = await _context.Users.FirstOrDefaultAsync(u => u.Id == id);
+            if (user == null)
+            {
+                return NotFound();
+            }
+
+            if (user.Role == "Admin")
+            {
+                TempData["ErrorMessage"] = "Admins cannot delete another admin account.";
+                return RedirectToAction(nameof(Index));
+            }
+
+            await DeleteUserAccountGraphAsync(user);
+            await _context.SaveChangesAsync();
+
+            TempData["SuccessMessage"] = $"Deleted {user.Name} (submission logs preserved).";
+            return RedirectToAction(nameof(Index));
+        }
+
+        // POST: /Users/RequestAccountDeletion
+        [HttpPost]
+        [ValidateAntiForgeryToken]
+        public async Task<IActionResult> RequestAccountDeletion(string reason)
+        {
+            var userId = CurrentUserId;
+            if (string.IsNullOrWhiteSpace(userId))
+            {
+                return RedirectToAction("Login", "Account");
+            }
+
+            if (IsAdmin)
+            {
+                TempData["ErrorMessage"] = "Admin accounts cannot submit self-deletion requests.";
+                return RedirectToAction(nameof(Index));
+            }
+
+            if (string.IsNullOrWhiteSpace(reason))
+            {
+                TempData["ErrorMessage"] = "Please provide a reason for deleting your account.";
+                return RedirectToAction(nameof(Index));
+            }
+
+            int adminCount = await _context.Users.CountAsync(u => u.Role == "Admin");
+            if (adminCount == 0)
+            {
+                TempData["ErrorMessage"] = "This action can't be done.";
+                return RedirectToAction(nameof(Index));
+            }
+
+            bool alreadyPending = await _context.AccountDeletionRequests
+                .AnyAsync(r => r.EmployeeId == userId && r.Status == "Pending");
+            if (alreadyPending)
+            {
+                TempData["ErrorMessage"] = "You already have a pending deletion request.";
+                return RedirectToAction(nameof(Index));
+            }
+
+            int requiredApprovals = adminCount == 1 ? 1 : (adminCount / 2) + 1;
+
+            _context.AccountDeletionRequests.Add(new AccountDeletionRequest
+            {
+                EmployeeId = userId,
+                Reason = reason.Trim(),
+                RequiredApprovals = requiredApprovals,
+                Status = "Pending"
+            });
+
+            await _context.SaveChangesAsync();
+            TempData["SuccessMessage"] = $"Deletion request submitted ({requiredApprovals} admin approval(s) required).";
+            return RedirectToAction(nameof(Index));
+        }
+
+        // POST: /Users/VoteDeletionRequest
+        [HttpPost]
+        [Authorize(Roles = "Admin")]
+        [ValidateAntiForgeryToken]
+        public async Task<IActionResult> VoteDeletionRequest(string requestId, bool approve)
+        {
+            var adminId = CurrentUserId;
+            if (string.IsNullOrWhiteSpace(adminId))
+            {
+                return RedirectToAction("Login", "Account");
+            }
+
+            var request = await _context.AccountDeletionRequests
+                .Include(r => r.Votes)
+                .FirstOrDefaultAsync(r => r.Id == requestId && r.Status == "Pending");
+
+            if (request == null)
+            {
+                TempData["ErrorMessage"] = "Pending deletion request was not found.";
+                return RedirectToAction(nameof(Index));
+            }
+
+            var existingVote = request.Votes.FirstOrDefault(v => v.AdminId == adminId);
+            if (existingVote == null)
+            {
+                request.Votes.Add(new AccountDeletionVote
+                {
+                    RequestId = request.Id,
+                    AdminId = adminId,
+                    Approved = approve,
+                    VotedAtUtc = DateTime.UtcNow
+                });
+            }
+            else
+            {
+                existingVote.Approved = approve;
+                existingVote.VotedAtUtc = DateTime.UtcNow;
+            }
+
+            int adminCount = await _context.Users.CountAsync(u => u.Role == "Admin");
+            if (adminCount == 0)
+            {
+                TempData["ErrorMessage"] = "This action can't be done.";
+                return RedirectToAction(nameof(Index));
+            }
+
+            int approvals = request.Votes.Count(v => v.Approved);
+            int rejections = request.Votes.Count(v => !v.Approved);
+            int majorityToReject = (adminCount / 2) + 1;
+
+            if (approvals >= request.RequiredApprovals)
+            {
+                request.Status = "Approved";
+                request.ResolvedAtUtc = DateTime.UtcNow;
+
+                var targetUser = await _context.Users.FirstOrDefaultAsync(u => u.Id == request.EmployeeId);
+                if (targetUser != null && targetUser.Role != "Admin")
+                {
+                    await DeleteUserAccountGraphAsync(targetUser);
+                }
+
+                await _context.SaveChangesAsync();
+                TempData["SuccessMessage"] = $"Deletion approved and completed for {targetUser?.Name ?? "employee"} (submission logs preserved).";
+                return RedirectToAction(nameof(Index));
+            }
+
+            if (adminCount > 1 && rejections >= majorityToReject)
+            {
+                request.Status = "Rejected";
+                request.ResolvedAtUtc = DateTime.UtcNow;
+                await _context.SaveChangesAsync();
+                TempData["SuccessMessage"] = "Deletion request rejected by admin quorum.";
+                return RedirectToAction(nameof(Index));
+            }
+
+            await _context.SaveChangesAsync();
+            TempData["SuccessMessage"] = approve
+                ? $"Approval recorded ({approvals}/{request.RequiredApprovals})."
+                : "Rejection vote recorded.";
+            return RedirectToAction(nameof(Index));
         }
 
         // GET: /Users/Details/{id}
@@ -526,6 +874,52 @@ namespace UserApplication.Controllers
             }
 
             return RedirectToAction(nameof(Details), new { id = userId });
+        }
+
+        private async Task DeleteUserAccountGraphAsync(User targetUser)
+        {
+            var attendanceRows = await _context.AttendanceRecords
+                .Where(a => a.UserId == targetUser.Id)
+                .ToListAsync();
+            if (attendanceRows.Count > 0)
+            {
+                _context.AttendanceRecords.RemoveRange(attendanceRows);
+            }
+
+            var taskRows = await _context.CompanyTasks
+                .Where(t => t.UserId == targetUser.Id)
+                .ToListAsync();
+            if (taskRows.Count > 0)
+            {
+                _context.CompanyTasks.RemoveRange(taskRows);
+            }
+
+            var employeeRequests = await _context.AccountDeletionRequests
+                .Include(r => r.Votes)
+                .Where(r => r.EmployeeId == targetUser.Id)
+                .ToListAsync();
+
+            if (employeeRequests.Count > 0)
+            {
+                foreach (var req in employeeRequests)
+                {
+                    if (req.Votes.Count > 0)
+                    {
+                        _context.AccountDeletionVotes.RemoveRange(req.Votes);
+                    }
+                }
+                _context.AccountDeletionRequests.RemoveRange(employeeRequests);
+            }
+
+            var adminVotes = await _context.AccountDeletionVotes
+                .Where(v => v.AdminId == targetUser.Id)
+                .ToListAsync();
+            if (adminVotes.Count > 0)
+            {
+                _context.AccountDeletionVotes.RemoveRange(adminVotes);
+            }
+
+            _context.Users.Remove(targetUser);
         }
 
         private async Task<(string OriginalName, string StoredName)?> SaveTaskAttachmentAsync(IFormFile file)
